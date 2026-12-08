@@ -1,0 +1,131 @@
+#!/bin/bash
+# fakevg -- a stand-in for vg in the tests of methylGrapherC against the Python program.
+#
+# It takes the three commands that methylGrapher runs (version, autoindex, giraffe) and answers
+# them the same way every time, so that two programs that call it the same way get the same
+# files. What it does is set by the environment:
+#
+#   FAKEVG_VERSION_FILE   version: print this file instead of the usual four lines
+#   FAKEVG_VERSION_ERR    version: this text on the standard error
+#   FAKEVG_VERSION_RC     version: exit status
+#   FAKEVG_AUTOINDEX_RC   autoindex: exit status
+#   FAKEVG_AUTOINDEX_NEW  autoindex: write the index files that vg 1.63 and later write
+#   FAKEVG_AUTOINDEX_EXTRA  autoindex: so many more lines on the standard output, and on the standard error
+#   FAKEVG_KEEP           giraffe: copy the files of reads into this directory
+#   FAKEVG_GAF_DIR        giraffe: print <dir>/<reference>.<name of the first file of reads>.gaf
+#                         (nothing if that file is not there) instead of made-up alignments
+#   FAKEVG_GIRAFFE_ERR    giraffe: this text on the standard error after the usual line
+#   FAKEVG_GIRAFFE_RC     giraffe: exit status
+export LC_ALL=C
+sub=${1:-}
+[ $# -gt 0 ] && shift
+
+case "$sub" in
+version)
+    if [ -n "${FAKEVG_VERSION_FILE:-}" ]; then
+        cat "$FAKEVG_VERSION_FILE"
+    else
+        echo 'vg version v1.59.0 "Casatico"'
+        echo 'Compiled with g++ (GCC) 9.4.0 on Linux'
+        echo 'Linked against libstd++ 20210601'
+        echo 'Built by fake@fakevg'
+    fi
+    [ -n "${FAKEVG_VERSION_ERR:-}" ] && printf '%s\n' "$FAKEVG_VERSION_ERR" >&2
+    exit "${FAKEVG_VERSION_RC:-0}"
+    ;;
+
+autoindex)
+    gfa=; prefix=; threads=; workflow=
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -g) gfa=$2; shift 2 ;;
+            -p) prefix=$2; shift 2 ;;
+            -t) threads=$2; shift 2 ;;
+            -w) workflow=$2; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    echo "[fakevg autoindex] gfa=$gfa prefix=$prefix workflow=$workflow threads=$threads" >&2
+    if [ ! -r "$gfa" ]; then
+        echo "error:[fakevg autoindex] cannot read $gfa" >&2
+        exit 1
+    fi
+    if [ -n "${FAKEVG_AUTOINDEX_NEW:-}" ]; then
+        names="dist giraffe.gbz shortread.withzip.min shortread.zipcodes"
+    else
+        names="dist giraffe.gbz min"
+    fi
+    for ext in $names; do
+        { echo "fakevg $ext"; cksum < "$gfa"; } > "$prefix.$ext"
+    done
+    echo "[fakevg autoindex] indexed $(grep -c '^S' "$gfa") segments"
+    i=0
+    while [ $i -lt "${FAKEVG_AUTOINDEX_EXTRA:-0}" ]; do
+        i=$((i + 1))
+        echo "[fakevg autoindex] line $i of the output"
+        echo "[fakevg autoindex] line $i of the errors" >&2
+    done
+    exit "${FAKEVG_AUTOINDEX_RC:-0}"
+    ;;
+
+giraffe)
+    gbz=; reads=(); all="$*"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -Z) gbz=$2; shift 2 ;;
+            -f) reads+=("$2"); shift 2 ;;
+            -t | -o | -M | -d | -m | -z) shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    ref=${gbz%.giraffe.gbz}; ref=${ref##*.}     # C2T or G2A
+    echo "[fakevg giraffe] $all" >&2
+    [ -n "${FAKEVG_GIRAFFE_ERR:-}" ] && printf '%s\n' "$FAKEVG_GIRAFFE_ERR" >&2
+    if [ -n "${FAKEVG_KEEP:-}" ]; then
+        mkdir -p "$FAKEVG_KEEP"
+        for f in "${reads[@]}"; do [ -e "$f" ] && cp "$f" "$FAKEVG_KEEP/$(basename "$f")"; done
+    fi
+    if [ -n "${FAKEVG_GAF_DIR:-}" ]; then
+        first=$(basename "${reads[0]:-none}"); first=${first%.gz}
+        [ -e "$FAKEVG_GAF_DIR/$ref.$first.gaf" ] && cat "$FAKEVG_GAF_DIR/$ref.$first.gaf"
+        exit "${FAKEVG_GIRAFFE_RC:-0}"
+    fi
+    paired=0; [ ${#reads[@]} -ge 2 ] && paired=1
+    end=0
+    for f in "${reads[@]}"; do
+        end=$((end + 1))
+        case "$f" in *.gz) gzip -dc "$f" 2> /dev/null ;; *) cat "$f" 2> /dev/null ;; esac |
+            awk -v ref="$ref" -v paired="$paired" -v end="$end" '
+                BEGIN { for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i; OFS = "\t" }
+                function hash(s,    i, h) {
+                    h = 7
+                    for (i = 1; i <= length(s); i++) h = (h * 31 + ord[substr(s, i, 1)]) % 1000003
+                    return h
+                }
+                NR % 4 == 1 { name = $1; sub(/^@/, "", name) }
+                NR % 4 == 2 {
+                    len = length($0)
+                    h = hash(name)            # the same for the read on both references
+                    g = hash(name "|" ref)    # another one on each
+                    if (h % 13 == 0) {        # a read without an alignment
+                        print name, len, "*", "*", "*", "*", "*", "*", "*", "*", "*", 255
+                        next
+                    }
+                    mapq = (h % 5 == 0) ? 60 : (g % 3) * 30
+                    score = (h % 7 < 3) ? len : len - (g % 4)
+                    if (h % 4 == 0) path = ">s" (h % 9) "<s" (g % 5)
+                    else if (h % 4 == 1) path = ">" ref (g % 7)
+                    else path = ">s" (h % 9)
+                    line = name OFS len OFS 0 OFS len OFS "+" OFS path OFS 500 OFS (g % 50) OFS (g % 50 + len) OFS len OFS len OFS mapq OFS "AS:i:" score
+                    if (paired) line = line OFS (end == 1 ? "fn:Z:" : "fp:Z:") name
+                    print line OFS "cs:Z::" len
+                }'
+    done
+    exit "${FAKEVG_GIRAFFE_RC:-0}"
+    ;;
+
+*)
+    echo "fakevg: unknown command: $sub" >&2
+    exit 1
+    ;;
+esac
